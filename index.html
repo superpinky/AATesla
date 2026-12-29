@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>AATesla — Proyección Local</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #050814;
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    #videoCanvas {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      touch-action: none;
+      cursor: crosshair;
+      background: #0b1020;
+    }
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(11, 16, 32, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      backdrop-filter: blur(8px);
+      font-size: 14px;
+      z-index: 20;
+      transition: opacity 0.2s ease;
+    }
+    #hud.hidden { opacity: 0; pointer-events: none; }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: #ef4444; box-shadow: 0 0 8px #ef4444;
+    }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .dot.wait { background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .badge.warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    button {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:active { background: #334155; }
+    #toggleHudBtn {
+      position: fixed;
+      bottom: 14px;
+      right: 14px;
+      z-index: 30;
+      opacity: 0.7;
+    }
+    #tokenOverlay {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(5, 8, 20, 0.94);
+      z-index: 40;
+      padding: 24px;
+    }
+    #tokenOverlay.show { display: flex; }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: #131b2e;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    input {
+      width: 100%;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      background: #0b1020;
+      color: #fff;
+      font-size: 16px;
+      font-family: monospace;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="videoCanvas" width="1280" height="720"></canvas>
+  </div>
+
+  <div id="hud">
+    <div class="row">
+      <div id="statusDot" class="dot"></div>
+      <strong id="statusText">Iniciando...</strong>
+      <span id="modeBadge" class="badge">WebCodecs H.264</span>
+      <span id="metrics">FPS: -- | RTT: -- ms | Decode: -- ms</span>
+    </div>
+    <div class="row">
+      <button id="btnH264">H.264</button>
+      <button id="btnJpeg">JPEG</button>
+      <button id="btnKeyframe">Keyframe</button>
+      <button id="btnReconnect">Reconectar</button>
+    </div>
+  </div>
+
+  <button id="toggleHudBtn">HUD</button>
+
+  <div id="tokenOverlay">
+    <div class="card">
+      <h2>AATesla — Vincular sesión</h2>
+      <p style="color:#94a3b8;font-size:14px;">
+        Pega el token secreto que aparece en la app AATesla de tu celular (solo la primera vez; luego queda guardado en el navegador).
+      </p>
+      <input id="tokenInput" placeholder="ej. a1b2c3d4e5f6..." />
+      <button id="saveTokenBtn" style="background:#16a34a;border:none;padding:12px;font-size:16px;">Conectar</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('videoCanvas');
+      const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      const statusDot = document.getElementById('statusDot');
+      const statusText = document.getElementById('statusText');
+      const modeBadge = document.getElementById('modeBadge');
+      const metricsEl = document.getElementById('metrics');
+      const hud = document.getElementById('hud');
+      const tokenOverlay = document.getElementById('tokenOverlay');
+      const tokenInput = document.getElementById('tokenInput');
+
+      document.getElementById('toggleHudBtn').addEventListener('click', () => {
+        hud.classList.toggle('hidden');
+      });
+
+      const supportsWebCodecs = Boolean(window.isSecureContext && typeof VideoDecoder !== 'undefined');
+      let desiredMode = supportsWebCodecs ? 'h264' : 'jpeg';
+
+      // Read token from URL (?t=...) or localStorage
+      const params = new URLSearchParams(location.search);
+      let token = params.get('t') || localStorage.getItem('aatesla_token') || '';
+      if (params.get('t')) {
+        localStorage.setItem('aatesla_token', token);
+      }
+
+      let signalWs = null;
+      let pc = null;
+      let dc = null;
+      let decoder = null;
+      let waitingForKeyFrame = true;
+      let lastRttMs = -1;
+      let framesThisSec = 0;
+      let currentFps = 0;
+      let lastDecodeMs = 0;
+      let jpegBusy = false;
+      let helloTimer = null;
+
+      // Chunk reassembly state
+      let curFrameId = -1;
+      let curChunks = null;
+      let curReceived = 0;
+
+      function updateModeBadge() {
+        if (desiredMode === 'h264') {
+          modeBadge.textContent = 'WebCodecs H.264 (P2P Local)';
+          modeBadge.className = 'badge';
+        } else {
+          modeBadge.textContent = supportsWebCodecs ? 'JPEG Fallback (P2P Local)' : 'JPEG (sin WebCodecs)';
+          modeBadge.className = 'badge warn';
+        }
+      }
+      updateModeBadge();
+
+      function setStatus(kind, label) {
+        statusDot.className = kind === 'ok' ? 'dot ok' : kind === 'wait' ? 'dot wait' : 'dot';
+        statusText.textContent = label;
+      }
+
+      function initWebCodecsDecoder() {
+        if (!supportsWebCodecs) return;
+        if (decoder) {
+          try { decoder.close(); } catch (_) {}
+          decoder = null;
+        }
+        waitingForKeyFrame = true;
+        decoder = new VideoDecoder({
+          output: (frame) => {
+            const t0 = performance.now();
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth;
+              canvas.height = frame.displayHeight;
+            }
+            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            frame.close();
+            lastDecodeMs = Math.round(performance.now() - t0);
+            framesThisSec++;
+          },
+          error: (err) => {
+            console.error('VideoDecoder error:', err);
+            waitingForKeyFrame = true;
+            sendControl({ type: 'keyframe' });
+          }
+        });
+        decoder.configure({
+          codec: 'avc1.42E01F',
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware'
+        });
+      }
+
+      async function renderJpegFrame(uint8) {
+        if (jpegBusy) return;
+        jpegBusy = true;
+        const t0 = performance.now();
+        try {
+          const blob = new Blob([uint8], { type: 'image/jpeg' });
+          const bitmap = await createImageBitmap(blob);
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          bitmap.close();
+          lastDecodeMs = Math.round(performance.now() - t0);
+          framesThisSec++;
+        } catch (e) {
+          console.error('JPEG error:', e);
+        } finally {
+          jpegBusy = false;
+        }
+      }
+
+      function handleReassembledPacket(buffer) {
+        if (buffer.byteLength <= 10) return;
+        const view = new DataView(buffer);
+        const type = view.getUint8(0);
+        const flags = view.getUint8(1);
+        const isKey = (flags & 1) === 1;
+        const high = view.getUint32(2);
+        const low = view.getUint32(6);
+        const tsMs = high * 4294967296 + low;
+        const payload = new Uint8Array(buffer, 10);
+
+        if (type === 1) {
+          if (!supportsWebCodecs) {
+            desiredMode = 'jpeg';
+            updateModeBadge();
+            sendControl({ type: 'mode', mode: 'jpeg' });
+            return;
+          }
+          if (!decoder || decoder.state === 'closed') initWebCodecsDecoder();
+          if (waitingForKeyFrame) {
+            if (!isKey) return;
+            waitingForKeyFrame = false;
+          }
+          try {
+            decoder.decode(new EncodedVideoChunk({
+              type: isKey ? 'key' : 'delta',
+              timestamp: tsMs * 1000,
+              data: payload
+            }));
+          } catch (e) {
+            waitingForKeyFrame = true;
+            sendControl({ type: 'keyframe' });
+          }
+        } else if (type === 2) {
+          renderJpegFrame(payload);
+        }
+      }
+
+      function handleDataChannelBinary(arrayBuffer) {
+        if (arrayBuffer.byteLength <= 4) return;
+        const view = new DataView(arrayBuffer);
+        const chunkIdx = view.getUint8(0);
+        const totalChunks = view.getUint8(1);
+        const frameId = view.getUint16(2);
+        const slice = new Uint8Array(arrayBuffer, 4);
+
+        if (totalChunks === 1) {
+          handleReassembledPacket(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
+          return;
+        }
+
+        if (frameId !== curFrameId) {
+          curFrameId = frameId;
+          curChunks = new Array(totalChunks);
+          curReceived = 0;
+        }
+        if (!curChunks || chunkIdx >= curChunks.length) return;
+        if (!curChunks[chunkIdx]) {
+          curChunks[chunkIdx] = slice;
+          curReceived++;
+        }
+        if (curReceived === curChunks.length) {
+          let totalLen = 0;
+          for (const c of curChunks) totalLen += c.byteLength;
+          const full = new Uint8Array(totalLen);
+          let off = 0;
+          for (const c of curChunks) {
+            full.set(c, off);
+            off += c.byteLength;
+          }
+          curFrameId = -1;
+          curChunks = null;
+          handleReassembledPacket(full.buffer);
+        }
+      }
+
+      function sendControl(obj) {
+        if (dc && dc.readyState === 'open') {
+          dc.send(JSON.stringify(obj));
+        }
+      }
+
+      function postSignal(obj) {
+        obj.from = 'tesla';
+        fetch(`https://ntfy.sh/aatesla-sig-${encodeURIComponent(token)}`, {
+          method: 'POST',
+          body: JSON.stringify(obj)
+        }).catch((e) => console.error('Signal POST error:', e));
+      }
+
+      function closePeer() {
+        if (dc) { try { dc.close(); } catch (_) {} dc = null; }
+        if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+      }
+
+      async function handleOffer(sdp) {
+        closePeer();
+        setStatus('wait', 'Negociando P2P local...');
+
+        // Strictly empty iceServers = 100% local LAN connection (zero cloud video)
+        pc = new RTCPeerConnection({ iceServers: [] });
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate && ev.candidate.candidate && ev.candidate.candidate.includes('typ host')) {
+            postSignal({
+              type: 'ice',
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex
+            });
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          const st = pc ? pc.iceConnectionState : 'closed';
+          if (st === 'connected' || st === 'completed') {
+            setStatus('ok', 'P2P Local conectado');
+          } else if (st === 'disconnected' || st === 'failed' || st === 'closed') {
+            setStatus('err', `P2P ${st} — reconectando...`);
+            scheduleHello();
+          }
+        };
+
+        pc.ondatachannel = (ev) => {
+          dc = ev.channel;
+          dc.binaryType = 'arraybuffer';
+          dc.onopen = () => {
+            if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
+            setStatus('ok', 'P2P Local conectado');
+            if (desiredMode === 'h264' && supportsWebCodecs) initWebCodecsDecoder();
+            sendControl({ type: 'mode', mode: desiredMode });
+            sendControl({ type: 'keyframe' });
+          };
+          dc.onclose = () => {
+            setStatus('err', 'Canal cerrado — reconectando...');
+            scheduleHello();
+          };
+          dc.onmessage = (m) => {
+            if (typeof m.data === 'string') {
+              try {
+                const msg = JSON.parse(m.data);
+                if (msg.type === 'pong' && msg.ts) {
+                  lastRttMs = Math.max(0, Math.round(performance.now() - msg.ts));
+                }
+              } catch (_) {}
+            } else if (m.data instanceof ArrayBuffer) {
+              handleDataChannelBinary(m.data);
+            }
+          };
+        };
+
+        await pc.setRemoteDescription({ type: 'offer', sdp });
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        postSignal({ type: 'answer', sdp: answer.sdp });
+      }
+
+      function scheduleHello() {
+        if (helloTimer) return;
+        postSignal({ type: 'hello' });
+        helloTimer = setInterval(() => {
+          if (dc && dc.readyState === 'open') {
+            clearInterval(helloTimer);
+            helloTimer = null;
+            return;
+          }
+          postSignal({ type: 'hello' });
+        }, 3500);
+      }
+
+      function startSignaling() {
+        if (!token) {
+          tokenOverlay.classList.add('show');
+          return;
+        }
+        tokenOverlay.classList.remove('show');
+        if (signalWs) { try { signalWs.close(); } catch (_) {} }
+
+        setStatus('wait', 'Buscando celular en el hotspot...');
+        signalWs = new WebSocket(`wss://ntfy.sh/aatesla-sig-${encodeURIComponent(token)}/ws`);
+
+        signalWs.onopen = () => {
+          scheduleHello();
+        };
+
+        signalWs.onmessage = async (ev) => {
+          try {
+            const env = JSON.parse(ev.data);
+            if (env.event !== 'message' || !env.message) return;
+            const msg = JSON.parse(env.message);
+            if (msg.from !== 'phone') return;
+
+            if (msg.type === 'offer' && msg.sdp) {
+              await handleOffer(msg.sdp);
+            } else if (msg.type === 'ice' && msg.candidate && pc) {
+              await pc.addIceCandidate({
+                candidate: msg.candidate,
+                sdpMid: msg.sdpMid,
+                sdpMLineIndex: msg.sdpMLineIndex
+              });
+            }
+          } catch (e) {
+            console.error('Signal parse error:', e);
+          }
+        };
+
+        signalWs.onclose = () => {
+          if (!dc || dc.readyState !== 'open') {
+            setStatus('err', 'Señalización desconectada, reintentando...');
+            setTimeout(startSignaling, 2500);
+          }
+        };
+      }
+
+      // Touch forwarding with letterboxed canvas mapping
+      function normalizedCoords(ev) {
+        const rect = canvas.getBoundingClientRect();
+        const canvasAspect = canvas.width / canvas.height;
+        const rectAspect = rect.width / rect.height;
+        let drawW = rect.width, drawH = rect.height, offsetX = 0, offsetY = 0;
+        if (rectAspect > canvasAspect) {
+          drawW = rect.height * canvasAspect;
+          offsetX = (rect.width - drawW) / 2;
+        } else {
+          drawH = rect.width / canvasAspect;
+          offsetY = (rect.height - drawH) / 2;
+        }
+        return {
+          x: Math.max(0, Math.min(1, (ev.clientX - rect.left - offsetX) / drawW)),
+          y: Math.max(0, Math.min(1, (ev.clientY - rect.top - offsetY) / drawH))
+        };
+      }
+
+      function bindPointer(eventName, actionName) {
+        canvas.addEventListener(eventName, (ev) => {
+          ev.preventDefault();
+          if (eventName === 'pointerdown') {
+            try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+          }
+          const pt = normalizedCoords(ev);
+          sendControl({
+            type: 'touch',
+            id: ev.pointerId,
+            action: actionName,
+            x: Number(pt.x.toFixed(4)),
+            y: Number(pt.y.toFixed(4))
+          });
+        }, { passive: false });
+      }
+      bindPointer('pointerdown', 'down');
+      bindPointer('pointermove', 'move');
+      bindPointer('pointerup', 'up');
+      bindPointer('pointercancel', 'cancel');
+
+      document.getElementById('btnH264').addEventListener('click', () => {
+        if (!supportsWebCodecs) return;
+        desiredMode = 'h264';
+        updateModeBadge();
+        initWebCodecsDecoder();
+        sendControl({ type: 'mode', mode: 'h264' });
+      });
+      document.getElementById('btnJpeg').addEventListener('click', () => {
+        desiredMode = 'jpeg';
+        updateModeBadge();
+        sendControl({ type: 'mode', mode: 'jpeg' });
+      });
+      document.getElementById('btnKeyframe').addEventListener('click', () => {
+        waitingForKeyFrame = true;
+        sendControl({ type: 'keyframe' });
+      });
+      document.getElementById('btnReconnect').addEventListener('click', () => {
+        closePeer();
+        startSignaling();
+      });
+      document.getElementById('saveTokenBtn').addEventListener('click', () => {
+        const val = tokenInput.value.trim();
+        if (!val) return;
+        token = val;
+        localStorage.setItem('aatesla_token', token);
+        startSignaling();
+      });
+
+      setInterval(() => {
+        currentFps = framesThisSec;
+        framesThisSec = 0;
+        const rttTxt = lastRttMs >= 0 ? `${lastRttMs} ms` : '--';
+        metricsEl.textContent = `FPS: ${currentFps} | RTT: ${rttTxt} | Decode: ${lastDecodeMs} ms`;
+        sendControl({ type: 'ping', ts: performance.now(), rtt: lastRttMs });
+      }, 1000);
+
+      startSignaling();
+    })();
+  </script>
+</body>
+</html>
