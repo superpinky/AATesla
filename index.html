@@ -361,26 +361,17 @@
 
       async function handleOffer(sdp) {
         closePeer();
-        setStatus('wait', 'Negociando P2P local...');
+        setStatus('wait', 'Oferta recibida — negociando P2P local...');
 
         // Strictly empty iceServers = 100% local LAN connection (zero cloud video)
         pc = new RTCPeerConnection({ iceServers: [] });
-
-        pc.onicecandidate = (ev) => {
-          if (ev.candidate && ev.candidate.candidate && ev.candidate.candidate.includes('typ host')) {
-            postSignal({
-              type: 'ice',
-              candidate: ev.candidate.candidate,
-              sdpMid: ev.candidate.sdpMid,
-              sdpMLineIndex: ev.candidate.sdpMLineIndex
-            });
-          }
-        };
 
         pc.oniceconnectionstatechange = () => {
           const st = pc ? pc.iceConnectionState : 'closed';
           if (st === 'connected' || st === 'completed') {
             setStatus('ok', 'P2P Local conectado');
+          } else if (st === 'checking') {
+            setStatus('wait', 'Conectando P2P local (ICE checking)...');
           } else if (st === 'disconnected' || st === 'failed' || st === 'closed') {
             setStatus('err', `P2P ${st} — reconectando...`);
             scheduleHello();
@@ -418,7 +409,23 @@
         await pc.setRemoteDescription({ type: 'offer', sdp });
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        postSignal({ type: 'answer', sdp: answer.sdp });
+
+        // Wait for local ICE gathering to complete (max 900ms) so all candidates are bundled in the single SDP Answer
+        await new Promise((resolve) => {
+          if (!pc || pc.iceGatheringState === 'complete') return resolve();
+          const timer = setTimeout(resolve, 900);
+          pc.onicegatheringstatechange = () => {
+            if (pc && pc.iceGatheringState === 'complete') {
+              clearTimeout(timer);
+              resolve();
+            }
+          };
+        });
+
+        if (pc && pc.localDescription) {
+          setStatus('wait', 'Respuesta SDP enviada — abriendo canal P2P...');
+          postSignal({ type: 'answer', sdp: pc.localDescription.sdp });
+        }
       }
 
       function scheduleHello() {
