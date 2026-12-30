@@ -346,12 +346,66 @@
         }
       }
 
+      // --- Minimal MQTT 3.1.1 over WSS signaling (zero CORS, zero external libs) ---
+      const textEnc = new TextEncoder();
+      const textDec = new TextDecoder();
+      let mqttPingTimer = null;
+
+      function mqttRemLen(len) {
+        const out = [];
+        do {
+          let b = len % 128;
+          len = Math.floor(len / 128);
+          if (len > 0) b |= 0x80;
+          out.push(b);
+        } while (len > 0);
+        return out;
+      }
+
+      function mqttStr(s) {
+        const b = textEnc.encode(s);
+        return [(b.length >> 8) & 0xff, b.length & 0xff, ...b];
+      }
+
+      function mqttConnect(clientId) {
+        const body = [...mqttStr('MQTT'), 4, 0x02, 0, 60, ...mqttStr(clientId)];
+        return new Uint8Array([0x10, ...mqttRemLen(body.length), ...body]);
+      }
+
+      function mqttSubscribe(topicFilter) {
+        const body = [0x00, 0x01, ...mqttStr(topicFilter), 0x00];
+        return new Uint8Array([0x82, ...mqttRemLen(body.length), ...body]);
+      }
+
+      function mqttPublish(topicName, payloadStr) {
+        const payload = textEnc.encode(payloadStr);
+        const body = [...mqttStr(topicName), ...payload];
+        return new Uint8Array([0x30, ...mqttRemLen(body.length), ...body]);
+      }
+
+      function mqttParsePublish(bytes) {
+        if (bytes.length < 4 || (bytes[0] & 0xf0) !== 0x30) return null;
+        let idx = 1, remLen = 0, mult = 1;
+        while (idx < bytes.length) {
+          const enc = bytes[idx++];
+          remLen += (enc & 0x7f) * mult;
+          if ((enc & 0x80) === 0) break;
+          mult *= 128;
+        }
+        const end = Math.min(bytes.length, idx + remLen);
+        if (idx + 2 > end) return null;
+        const tLen = (bytes[idx] << 8) | bytes[idx + 1];
+        idx += 2 + tLen;
+        const qos = (bytes[0] & 0x06) >> 1;
+        if (qos > 0) idx += 2;
+        if (idx > end) return null;
+        return textDec.decode(bytes.subarray(idx, end));
+      }
+
       function postSignal(obj) {
+        if (!signalWs || signalWs.readyState !== WebSocket.OPEN) return;
         obj.from = 'tesla';
-        fetch(`https://ntfy.sh/aatesla-sig-${encodeURIComponent(token)}`, {
-          method: 'POST',
-          body: JSON.stringify(obj)
-        }).catch((e) => console.error('Signal POST error:', e));
+        signalWs.send(mqttPublish(`aatesla/sig/${token}`, JSON.stringify(obj)));
       }
 
       function closePeer() {
@@ -432,13 +486,13 @@
         if (helloTimer) return;
         postSignal({ type: 'hello' });
         helloTimer = setInterval(() => {
-          if (dc && dc.readyState === 'open') {
+          if ((dc && dc.readyState === 'open') || (pc && pc.iceConnectionState === 'checking')) {
             clearInterval(helloTimer);
             helloTimer = null;
             return;
           }
           postSignal({ type: 'hello' });
-        }, 3500);
+        }, 10000);
       }
 
       function startSignaling() {
@@ -447,37 +501,49 @@
           return;
         }
         tokenOverlay.classList.remove('show');
+        if (mqttPingTimer) { clearInterval(mqttPingTimer); mqttPingTimer = null; }
         if (signalWs) { try { signalWs.close(); } catch (_) {} }
 
-        setStatus('wait', 'Buscando celular en el hotspot...');
-        signalWs = new WebSocket(`wss://ntfy.sh/aatesla-sig-${encodeURIComponent(token)}/ws`);
+        setStatus('wait', 'Conectando señalización WSS...');
+        signalWs = new WebSocket('wss://broker.emqx.io:8084/mqtt', 'mqtt');
+        signalWs.binaryType = 'arraybuffer';
 
         signalWs.onopen = () => {
-          scheduleHello();
+          const cid = 'aatesla-web-' + Math.random().toString(16).slice(2, 10);
+          signalWs.send(mqttConnect(cid));
         };
 
         signalWs.onmessage = async (ev) => {
-          try {
-            const env = JSON.parse(ev.data);
-            if (env.event !== 'message' || !env.message) return;
-            const msg = JSON.parse(env.message);
-            if (msg.from !== 'phone') return;
-
-            if (msg.type === 'offer' && msg.sdp) {
-              await handleOffer(msg.sdp);
-            } else if (msg.type === 'ice' && msg.candidate && pc) {
-              await pc.addIceCandidate({
-                candidate: msg.candidate,
-                sdpMid: msg.sdpMid,
-                sdpMLineIndex: msg.sdpMLineIndex
-              });
+          if (!(ev.data instanceof ArrayBuffer)) return;
+          const bytes = new Uint8Array(ev.data);
+          const pType = bytes[0] & 0xf0;
+          if (pType === 0x20) {
+            // CONNACK
+            signalWs.send(mqttSubscribe(`aatesla/sig/${token}`));
+            setStatus('wait', 'Buscando celular en el hotspot...');
+            scheduleHello();
+            mqttPingTimer = setInterval(() => {
+              if (signalWs && signalWs.readyState === WebSocket.OPEN) {
+                signalWs.send(new Uint8Array([0xc0, 0x00]));
+              }
+            }, 25000);
+          } else if (pType === 0x30) {
+            const raw = mqttParsePublish(bytes);
+            if (!raw) return;
+            try {
+              const msg = JSON.parse(raw);
+              if (msg.from !== 'phone') return;
+              if (msg.type === 'offer' && msg.sdp) {
+                await handleOffer(msg.sdp);
+              }
+            } catch (e) {
+              console.error('Signal parse error:', e);
             }
-          } catch (e) {
-            console.error('Signal parse error:', e);
           }
         };
 
         signalWs.onclose = () => {
+          if (mqttPingTimer) { clearInterval(mqttPingTimer); mqttPingTimer = null; }
           if (!dc || dc.readyState !== 'open') {
             setStatus('err', 'Señalización desconectada, reintentando...');
             setTimeout(startSignaling, 2500);
