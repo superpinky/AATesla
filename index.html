@@ -482,16 +482,16 @@
         }
       }
 
-      function scheduleHello() {
+      function scheduleHello(forceFirst = false) {
         if (helloTimer) return;
-        postSignal({ type: 'hello' });
+        postSignal({ type: 'hello', force: forceFirst });
         helloTimer = setInterval(() => {
           if ((dc && dc.readyState === 'open') || (pc && pc.iceConnectionState === 'checking')) {
             clearInterval(helloTimer);
             helloTimer = null;
             return;
           }
-          postSignal({ type: 'hello' });
+          postSignal({ type: 'hello', force: false });
         }, 10000);
       }
 
@@ -521,7 +521,7 @@
             // CONNACK
             signalWs.send(mqttSubscribe(`aatesla/sig/${token}`));
             setStatus('wait', 'Buscando celular en el hotspot...');
-            scheduleHello();
+            scheduleHello(true);
             mqttPingTimer = setInterval(() => {
               if (signalWs && signalWs.readyState === WebSocket.OPEN) {
                 signalWs.send(new Uint8Array([0xc0, 0x00]));
