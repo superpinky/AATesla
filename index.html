@@ -570,16 +570,24 @@
         };
       }
 
+      const activePointers = new Set();
+
       function bindPointer(eventName, actionName) {
         canvas.addEventListener(eventName, (ev) => {
+          if (eventName === 'pointermove' && !activePointers.has(ev.pointerId)) {
+            return; // Ignore mouse hover without button pressed!
+          }
           ev.preventDefault();
           if (eventName === 'pointerdown') {
+            activePointers.add(ev.pointerId);
             try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+          } else if (eventName === 'pointerup' || eventName === 'pointercancel') {
+            if (!activePointers.delete(ev.pointerId)) return;
           }
           const pt = normalizedCoords(ev);
           sendControl({
             type: 'touch',
-            id: ev.pointerId,
+            id: 0,
             action: actionName,
             x: Number(pt.x.toFixed(4)),
             y: Number(pt.y.toFixed(4))
